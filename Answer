@@ -1,0 +1,91 @@
+from machine import Pin, I2C
+import time
+
+# --------- constants / wiring ----------
+I2C_ID = 1
+SDA_PIN = 14
+SCL_PIN = 15
+BTN_PIN = 10
+RTC_ADDR = 0x68
+REG_SECONDS = 0x00  # DS3231 seconds
+REG_MINUTES = 0x01  # DS3231 minutes
+
+DEBOUNCE_MS = 30
+
+# --------- hardware setup ----------
+i2c = I2C(I2C_ID, sda=Pin(SDA_PIN), scl=Pin(SCL_PIN))
+button = Pin(BTN_PIN, Pin.IN, Pin.PULL_DOWN)
+
+# --------- helpers ----------
+def bcd_to_dec(x):
+    return (x >> 4) * 10 + (x & 0x0F)
+
+def read_rtc_total_seconds():
+    # read minutes+seconds together; robust across 59 -> 00 wrap
+    data = i2c.readfrom_mem(RTC_ADDR, REG_SECONDS, 2)
+    sec = bcd_to_dec(data[0] & 0x7F)
+    minute = bcd_to_dec(data[1] & 0x7F)
+    return minute * 60 + sec  # 0..3599 (we don't need hours for a 15s game)
+
+class CsvLogger:
+    def __init__(self, path="elapsed_time.txt"):
+        self.path = path
+        # ensure header exists once (lightweight check)
+        try:
+            with open(self.path, "r") as f:
+                has_header = f.readline().startswith("trial,elapsed_s")
+        except OSError:
+            has_header = False
+        if not has_header:
+            with open(self.path, "a") as f:
+                f.write("trial,elapsed_s,start_s,stop_s\n")
+
+    def write_row(self, trial, elapsed, start_s, stop_s):
+        with open(self.path, "a") as f:
+            f.write(f"{trial},{elapsed},{start_s},{stop_s}\n")
+
+# --------- main state machine ----------
+logger = CsvLogger()
+state_running = False
+trial = 0
+start_total = 0
+
+last_level = 0
+last_edge_ms = 0
+
+print("Time perception game: press to start, press again to stop. Ctrl-C to quit.")
+
+while True:
+    try:
+        level = button.value()
+        now_ms = time.ticks_ms()
+
+        # Rising edge detect with debounce
+        if level == 1 and last_level == 0:
+            if time.ticks_diff(now_ms, last_edge_ms) >= DEBOUNCE_MS:
+                last_edge_ms = now_ms
+
+                if not state_running:
+                    # start timing
+                    start_total = read_rtc_total_seconds()
+                    state_running = True
+                    trial += 1
+                    print(f"[Trial {trial}] Started at {start_total % 60:02d}s")
+                else:
+                    # stop timing
+                    stop_total = read_rtc_total_seconds()
+                    # handle wrap across minute boundary (0..3599 space)
+                    elapsed = (stop_total - start_total) % 3600
+                    # for the 15s game, we only care modulo 60
+                    elapsed %= 60
+                    state_running = False
+
+                    logger.write_row(trial, elapsed, start_total, stop_total)
+                    print(f"[Trial {trial}] Elapsed: {elapsed} s (start={start_total}, stop={stop_total})")
+
+        last_level = level
+        time.sleep(0.005)
+
+    except KeyboardInterrupt:
+        print("\nExiting. Log saved to flash.")
+        break
